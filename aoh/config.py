@@ -79,13 +79,14 @@ class Settings:
     def zone(self) -> ZoneInfo:
         return ZoneInfo(self.tz)
 
-    def resolve_engine(self) -> tuple[str, str]:
+    def resolve_engine(self, requested: str | None = None) -> tuple[str, str]:
         """Return (engine name, why). `auto` only picks claude_sdk when a token is set."""
-        if self.engine == "auto":
+        requested = requested or self.engine
+        if requested == "auto":
             if self.oauth_token:
                 return "claude_sdk", "auto: CLAUDE_CODE_OAUTH_TOKEN is set"
             return "scripted", "auto: no CLAUDE_CODE_OAUTH_TOKEN, so the free rule-based engine ($0)"
-        return self.engine, f"set explicitly by AOH_ENGINE={self.engine}"
+        return requested, f"set explicitly by AOH_ENGINE={requested}"
 
 
 def _text(env: dict, key: str, default: str | None = None) -> str | None:

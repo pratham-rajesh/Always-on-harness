@@ -7,6 +7,7 @@ the work. Subcommands for pieces that are not built yet say so instead of failin
 from __future__ import annotations
 
 import argparse
+import asyncio
 import sys
 
 from . import __version__
@@ -33,12 +34,50 @@ def build_parser() -> argparse.ArgumentParser:
     return p
 
 
+async def once(prompt: str, engine_name: str | None) -> int:
+    """Run one prompt through the engine with no inbox or worker: a quick way to try an engine."""
+    from .config import load_settings
+    from .engines import get_engine
+    from .engines.base import GateResult, TurnRequest
+    from .tools import ToolContext, all_tools
+
+    settings = load_settings()
+    engine = get_engine(settings, engine_name)
+
+    async def gate(tool: str, tool_input: dict) -> GateResult:
+        # The real policy gate arrives in phase 8; until then `once` refuses every tool call.
+        return GateResult(False, "the policy gate is not wired up yet")
+
+    async def show(event) -> None:
+        if event.kind in ("tool_call", "tool_result"):
+            print(f"  [{event.kind}] {event.data}", file=sys.stderr)
+
+    persona = settings.persona_path.read_text(encoding="utf-8") if settings.persona_path.is_file() else ""
+    result = await engine.run(
+        TurnRequest(
+            prompt=prompt,
+            system_append=persona,
+            session_id=None,
+            model=settings.model,
+            cwd=settings.workspace,
+            tools=all_tools(),
+            tool_ctx=ToolContext(settings=settings, source="cli"),
+            gate=gate,
+            on_event=show,
+        )
+    )
+    print(result.text)
+    return 1 if result.is_error else 0
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "doctor":
         from .doctor import main as doctor_main
 
         return doctor_main()
+    if args.cmd == "once":
+        return asyncio.run(once(args.prompt, args.engine))
     print(f"`aoh {args.cmd}` is not built yet; see the build phases.", file=sys.stderr)
     return 2
 
