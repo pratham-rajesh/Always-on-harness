@@ -1,3 +1,130 @@
-"""Slash commands the harness answers itself, with no model turn (/status, /new, /timers, /pause ...).
-They never count against the daily turn cap.
+"""Slash commands the harness answers itself, with no model turn (/status, /new, /pause ...).
+
+They never count against the daily turn cap. The worker calls run() for a chat row whose body
+starts with "/". Commands that belong to later pieces (/timers, /memory, /approve ...) are added
+to COMMANDS by those phases; an unknown command gets a pointer to /help.
+Approvals are NOT handled here in the end: /approve and /deny are resolved out of band by the
+channel (the worker may be blocked inside the very turn that is waiting for the answer).
 """
+
+from __future__ import annotations
+
+import sqlite3
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from typing import Awaitable, Callable
+
+from .config import Settings
+from .store import kv_get, kv_set, parse_ts, to_ts
+
+
+@dataclass
+class CommandContext:
+    db: sqlite3.Connection
+    settings: Settings
+    engine_name: str
+    conversation: str = "main"
+
+
+Handler = Callable[[CommandContext, str], Awaitable[str]]
+
+
+def today_start(settings: Settings) -> str:
+    """Start of the current local day, as a stored UTC timestamp. The daily turn cap resets then."""
+    local = datetime.now(settings.zone).replace(hour=0, minute=0, second=0, microsecond=0)
+    return to_ts(local)
+
+
+def turns_today(db: sqlite3.Connection, settings: Settings) -> int:
+    return db.execute("SELECT COUNT(*) FROM turns WHERE started_at>=?", (today_start(settings),)).fetchone()[0]
+
+
+def _duration(seconds: float) -> str:
+    seconds = int(seconds)
+    if seconds < 60:
+        return f"{seconds}s"
+    if seconds < 3600:
+        return f"{seconds // 60}m {seconds % 60}s"
+    return f"{seconds // 3600}h {seconds % 3600 // 60}m"
+
+
+async def cmd_help(ctx: CommandContext, args: str) -> str:
+    lines = ["Commands:"]
+    lines += [f"  /{name:<8} {desc}" for name, (_, desc) in COMMANDS.items()]
+    return "\n".join(lines)
+
+
+async def cmd_status(ctx: CommandContext, args: str) -> str:
+    db, s = ctx.db, ctx.settings
+    started = kv_get(db, "started_at")
+    uptime = _duration((datetime.now(timezone.utc) - parse_ts(started)).total_seconds()) if started else "unknown"
+    queued = db.execute("SELECT COUNT(*) FROM inbox WHERE status='queued'").fetchone()[0]
+    running = db.execute("SELECT COUNT(*) FROM inbox WHERE status='claimed'").fetchone()[0]
+    ledger = db.execute(
+        "SELECT COUNT(*) n, COALESCE(SUM(input_tokens),0) i, COALESCE(SUM(output_tokens),0) o, "
+        "COALESCE(SUM(cost_estimate_usd),0) c FROM turns WHERE started_at>=?",
+        (today_start(s),),
+    ).fetchone()
+    timer = db.execute(
+        "SELECT id, next_fire_at FROM timers WHERE status='active' AND next_fire_at IS NOT NULL "
+        "ORDER BY next_fire_at LIMIT 1"
+    ).fetchone()
+    pending = db.execute("SELECT COUNT(*) FROM approvals WHERE status='pending'").fetchone()[0]
+    session = db.execute("SELECT * FROM sessions WHERE conversation=?", (ctx.conversation,)).fetchone()
+    if session:
+        session_line = f"resumed session {session['session_id']} ({session['turns']} turns so far)"
+    else:
+        session_line = "fresh session (the next message starts a new one)"
+    paused = kv_get(db, "paused") == "1"
+    next_timer = "none"
+    if timer:
+        local = parse_ts(timer["next_fire_at"]).astimezone(s.zone)
+        next_timer = f"#{timer['id']} at {local:%a %d %b %H:%M}"
+    return "\n".join(
+        [
+            f"engine: {ctx.engine_name} · model: {s.model}",
+            f"state: {'PAUSED (no new turns; /resume to continue)' if paused else 'running'} · uptime {uptime}",
+            f"queue: {queued} queued, {running} in progress",
+            f"today: {ledger['n']}/{s.max_turns_per_day} turns · {ledger['i']} in / {ledger['o']} out tokens "
+            f"· ~${ledger['c']:.4f}",
+            f"next timer: {next_timer}",
+            f"pending approvals: {pending}",
+            f"session: {session_line}",
+        ]
+    )
+
+
+async def cmd_new(ctx: CommandContext, args: str) -> str:
+    ctx.db.execute("DELETE FROM sessions WHERE conversation=?", (ctx.conversation,))
+    return "Okay, starting fresh. I won't resume the previous session on the next message."
+
+
+async def cmd_pause(ctx: CommandContext, args: str) -> str:
+    kv_set(ctx.db, "paused", "1")
+    return "Paused. Messages are still accepted and queued, but I won't start any turns. /resume to continue."
+
+
+async def cmd_resume(ctx: CommandContext, args: str) -> str:
+    kv_set(ctx.db, "paused", "0")
+    return "Resumed. Working through the queue."
+
+
+# name -> (handler, one-line help). Later phases add their commands here.
+COMMANDS: dict[str, tuple[Handler, str]] = {
+    "help": (cmd_help, "list commands"),
+    "status": (cmd_status, "engine, queue, today's usage, next timer"),
+    "new": (cmd_new, "forget the chat session; start fresh"),
+    "pause": (cmd_pause, "kill switch: stop starting turns"),
+    "resume": (cmd_resume, "undo /pause"),
+}
+
+
+async def run(ctx: CommandContext, body: str) -> str:
+    """Run one slash command and return the reply text."""
+    parts = body.strip().split(None, 1)
+    name = parts[0].lstrip("/").split("@")[0].lower()  # Telegram sends /status@MyBot in groups
+    args = parts[1] if len(parts) > 1 else ""
+    entry = COMMANDS.get(name)
+    if entry is None:
+        return f"Unknown command /{name}. Try /help."
+    return await entry[0](ctx, args)

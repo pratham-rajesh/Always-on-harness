@@ -70,12 +70,59 @@ async def once(prompt: str, engine_name: str | None) -> int:
     return 1 if result.is_error else 0
 
 
+async def run(console: bool) -> None:
+    """The one process: worker + outbox dispatcher (+ console reader), all talking through SQLite."""
+    import logging
+
+    from . import outbox
+    from .channels import console as console_channel
+    from .config import load_settings
+    from .engines import get_engine
+    from .store import connect, kv_set, now
+    from .worker import Worker
+
+    logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", datefmt="%H:%M:%S")
+    settings = load_settings()
+    settings.workspace.mkdir(parents=True, exist_ok=True)
+    engine = get_engine(settings)
+    name, why = settings.resolve_engine()
+    print(f"aoh {__version__} · engine: {engine.name} ({why})", flush=True)
+
+    # One connection per task, all pointing at the same file.
+    main_db = connect(settings.db_path)
+    kv_set(main_db, "started_at", now())
+    registry = {"console": console_channel.ConsoleChannel()}
+    tasks = [
+        asyncio.create_task(Worker(settings, connect(settings.db_path), engine).loop(), name="worker"),
+        asyncio.create_task(outbox.dispatch_loop(connect(settings.db_path), registry), name="outbox"),
+    ]
+    if console:
+        tasks.append(asyncio.create_task(console_channel.read_loop(connect(settings.db_path)), name="console"))
+    try:
+        await asyncio.gather(*tasks)
+    finally:
+        for task in tasks:
+            task.cancel()
+
+
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     if args.cmd == "doctor":
         from .doctor import main as doctor_main
 
         return doctor_main()
+    if args.cmd == "ctl":
+        from .ctl import main as ctl_main
+
+        return ctl_main(args.args)
+    if args.cmd == "run":
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+        try:
+            asyncio.run(run(args.console))
+        except KeyboardInterrupt:
+            print("\nstopped.")
+        return 0
     if args.cmd == "once":
         return asyncio.run(once(args.prompt, args.engine))
     print(f"`aoh {args.cmd}` is not built yet; see the build phases.", file=sys.stderr)
