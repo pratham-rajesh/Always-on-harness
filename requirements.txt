@@ -1,0 +1,13 @@
+fastapi
+uvicorn[standard]
+httpx
+croniter
+pyyaml
+python-dotenv
+
+# optional engine (never installed for the demo):
+# claude-agent-sdk
+
+# dev:
+# pytest
+# pytest-asyncio

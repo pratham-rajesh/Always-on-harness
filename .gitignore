@@ -1,0 +1,25 @@
+# local planning doc, never committed
+plan.md
+
+# python
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.venv/
+.pytest_cache/
+
+# secrets and runtime state
+.env
+data/
+
+# the agent's workspace: commit only the seed files
+workspace/*
+!workspace/memory/
+workspace/memory/*
+!workspace/memory/core.md
+!workspace/memory/index.md
+!workspace/memory/notes/
+workspace/memory/notes/*
+!workspace/memory/notes/.gitkeep

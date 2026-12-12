@@ -1,0 +1,36 @@
+# Permission rules. Harness-owned: the agent cannot edit this file (see aoh/policy.py).
+# Order of evaluation: hard invariants in code, then `deny` rules, then the first matching
+# allow/ask rule in file order, then `default`.
+default: ask
+approval_timeout_seconds: 300
+background_ask: wait          # wait | deny  (deny = never page me for background jobs)
+rules:
+  - id: no-sudo
+    tool: Bash
+    command: '\b(sudo|su|mkfs|shutdown|reboot|dd)\b|rm\s+-[a-z]*r[a-z]*f?\s+(/|~)'
+    action: deny
+  - id: no-pipe-to-shell
+    tool: Bash
+    command: '(curl|wget)[^|]*\|\s*(ba|z)?sh'
+    action: deny
+  - id: read-only-shell
+    tool: Bash
+    command: '^\s*(ls|pwd|date|whoami|cat|head|tail|wc|echo|grep|find|tree|python --version|git (status|log|diff|show))\b[^;&|`$<>]*$'
+    action: allow
+  - id: publish-needs-me
+    tool: Bash
+    command: '\bgit\s+push\b|\bnpm\s+publish\b|\bdocker\s+push\b|\bcurl\b.*\s-X\s*(POST|PUT|PATCH|DELETE)'
+    action: ask
+  - id: workspace-files
+    tool: Read|Write|Edit|Glob|Grep
+    path: 'workspace/**'
+    action: allow
+  - id: web-search
+    tool: WebSearch
+    action: allow
+  - id: web-fetch
+    tool: WebFetch
+    action: ask
+  - id: other-shell
+    tool: Bash
+    action: ask
