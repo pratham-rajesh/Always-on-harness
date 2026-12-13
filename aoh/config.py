@@ -174,7 +174,9 @@ def load_settings(env: dict | None = None, *, dotenv_path: str | Path | None = "
         min_cron_interval_min=_int(env, "AOH_MIN_CRON_INTERVAL_MIN", 5, 1),
         reflect_cron=reflect,
         scripted_delay_ms=_int(env, "AOH_SCRIPTED_DELAY_MS", 800, 0),
-        data_dir=Path(_text(env, "AOH_DATA_DIR", "./data") or "./data"),
-        workspace=Path(_text(env, "AOH_WORKSPACE", "./workspace") or "./workspace"),
-        config_dir=Path(_text(env, "AOH_CONFIG_DIR", "./config") or "./config"),
+        # Absolute on purpose: the permission policy compares paths, and a relative "./workspace"
+        # would mean different things to the policy, the engine and the shell.
+        data_dir=Path(_text(env, "AOH_DATA_DIR", "./data") or "./data").resolve(),
+        workspace=Path(_text(env, "AOH_WORKSPACE", "./workspace") or "./workspace").resolve(),
+        config_dir=Path(_text(env, "AOH_CONFIG_DIR", "./config") or "./config").resolve(),
     )

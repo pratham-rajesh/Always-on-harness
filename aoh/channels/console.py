@@ -12,13 +12,17 @@ import sqlite3
 import sys
 import threading
 
-from .. import inbox
+from .. import approvals, inbox
 
 
 class ConsoleChannel:
     async def send(self, row: sqlite3.Row) -> str | None:
         label = {"approval": "approval needed", "alert": "alert"}.get(row["kind"], "agent")
-        print(f"\n[{label}] {row['body']}\n", flush=True)
+        body = row["body"]
+        if row["kind"] == "approval":
+            n = row["approval_id"]
+            body += f"\n(answer with /approve {n} or /deny {n}, or `aohctl approve {n}` from another terminal)"
+        print(f"\n[{label}] {body}\n", flush=True)
         return None
 
 
@@ -36,5 +40,5 @@ async def read_loop(db: sqlite3.Connection) -> None:
     print("console ready: type a message and press Enter (Ctrl+C to stop)", flush=True)
     while (line := await lines.get()) is not None:
         text = line.strip()
-        if text:
+        if text and not approvals.handle_text(db, text, "console", "console"):  # approvals skip the inbox
             inbox.submit(db, "console", text, reply_to="console")

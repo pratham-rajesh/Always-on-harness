@@ -1,6 +1,8 @@
 """Shared fixtures: a temp database, settings and a worker driven step by step (no real clock waits)."""
 
+import shutil
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
@@ -9,9 +11,13 @@ from aoh.config import load_settings
 from aoh.engines.scripted import ScriptedEngine
 from aoh.worker import Worker
 
+REPO_CONFIG = Path(__file__).resolve().parent.parent / "config"
+
 
 @pytest.fixture
 def settings(tmp_path):
+    # A copy of the real config/ (persona and policy), so tests run the policy that ships.
+    shutil.copytree(REPO_CONFIG, tmp_path / "config")
     return load_settings(
         {
             "AOH_DATA_DIR": str(tmp_path / "data"),

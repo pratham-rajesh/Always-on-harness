@@ -81,16 +81,13 @@ def check_dirs(s: Settings) -> Check:
 
 
 def check_policy(s: Settings) -> Check:
-    if not s.policy_path.is_file():
-        return "fail", "policy file", f"{s.policy_path} not found"
-    try:
-        import yaml
+    from .policy import PolicyError, load_policy
 
-        data = yaml.safe_load(s.policy_path.read_text(encoding="utf-8")) or {}
-    except Exception as exc:  # a broken policy must be loud, whatever the cause
-        return "fail", "policy file", f"{s.policy_path} does not parse: {exc}"
-    rules = data.get("rules", []) if isinstance(data, dict) else []
-    return "ok", "policy file", f"{s.policy_path} ({len(rules)} rules)"
+    try:
+        policy = load_policy(s)
+    except PolicyError as exc:  # a broken policy must be loud: the harness will not start with it
+        return "fail", "policy file", str(exc)
+    return "ok", "policy file", f"{s.policy_path} ({len(policy.rules)} rules, default {policy.default})"
 
 
 def run_checks(s: Settings) -> list[Check]:

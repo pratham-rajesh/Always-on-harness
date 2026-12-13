@@ -4,31 +4,30 @@ Two lanes. Chat: one turn at a time, several queued messages answered together. 
 (timers, webhooks): a few in parallel, each in a fresh session, silent unless the agent calls
 send_message. Every model turn gets a ledger row; slash commands are answered with no turn.
 Chat turns resume the engine session when it is recent (sessions.py); /reflect and the nightly
-reflect timer run a memory-consolidation turn. The worker hands every engine a gate (make_gate)
-that all tool calls must pass; phase 8 swaps its placeholder rules for the real policy. Nothing in here may crash the loop: handle() catches
-everything and records the failure on the inbox row.
+reflect timer run a memory-consolidation turn. Every engine gets a gate (gate.py) that all of its
+tool calls must pass: the policy decides, and a risky call waits for the person's approval while
+the turn stays blocked. Nothing in here may crash the loop: handle() catches everything and
+records the failure on the inbox row.
 """
 
 from __future__ import annotations
 
 import asyncio
-import json
 import logging
 import sqlite3
 from dataclasses import dataclass
-from pathlib import Path
 
-from . import commands, inbox, memory, outbox, sessions
+from . import approvals, commands, inbox, memory, outbox, sessions
 from .config import Settings
-from .engines.base import Engine, EngineEvent, GateResult, TurnRequest, TurnResult
+from .engines.base import Engine, EngineEvent, TurnRequest, TurnResult
+from .gate import make_gate
+from .policy import PolicyError, load_policy
 from .store import kv_get, kv_set, now
 from .tools import ToolContext, all_tools
 
 log = logging.getLogger("aoh.worker")
 
 TICK_S = 0.5
-HARNESS_TOOL_PREFIX = "mcp__aoh__"
-FILE_TOOLS = {"Read", "Write", "Edit", "Glob", "Grep"}
 
 
 @dataclass
@@ -68,6 +67,7 @@ class Worker:
     async def step(self) -> None:
         """One pass: start whatever work is ready. Never waits for a turn to finish."""
         kv_set(self.db, "worker_last_tick", now())
+        approvals.expire_stale(self.db)  # a card nobody is waiting on any more must not stay tappable
         self.background_tasks = {t for t in self.background_tasks if not t.done()}
         paused = kv_get(self.db, "paused") == "1"
         if paused:
@@ -158,32 +158,37 @@ class Worker:
              int(session_id is not None), prompt, now()),
         ).lastrowid
         persona_path = self.settings.persona_path
-        req = TurnRequest(
-            prompt=prompt,
-            system_append=persona_path.read_text(encoding="utf-8") if persona_path.is_file() else "",
-            session_id=session_id,
-            model=self.settings.model,
-            cwd=self.settings.workspace,
-            tools=all_tools(),
-            tool_ctx=ToolContext(
-                settings=self.settings,
-                db=self.db,
-                turn_id=turn_id,
-                lane=lane,
-                conversation=head["conversation"],
-                reply_to=head["reply_to"] if lane == "chat" else None,
-                source=head["source"],
-            ),
-            gate=self.make_gate(turn_id, lane),
-            on_event=self._on_event,
-        )
         status, error, result = "ok", None, None
         try:
+            # Read on every turn, so an edit to policy.yaml applies at once. A broken file stops the
+            # turn (fail closed) instead of running tools with no rules.
+            policy = load_policy(self.settings)
+            req = TurnRequest(
+                prompt=prompt,
+                system_append=persona_path.read_text(encoding="utf-8") if persona_path.is_file() else "",
+                session_id=session_id,
+                model=self.settings.model,
+                cwd=self.settings.workspace,
+                tools=all_tools(),
+                tool_ctx=ToolContext(
+                    settings=self.settings,
+                    db=self.db,
+                    turn_id=turn_id,
+                    lane=lane,
+                    conversation=head["conversation"],
+                    reply_to=head["reply_to"] if lane == "chat" else None,
+                    source=head["source"],
+                ),
+                gate=make_gate(self.settings, self.db, policy, turn_id=turn_id, lane=lane, reply_to=head["reply_to"]),
+                on_event=self._on_event,
+            )
             result = await asyncio.wait_for(self.engine.run(req), self.settings.turn_timeout_s)
             if result.is_error:
                 status, error = "error", result.error or "the engine reported an error"
         except asyncio.TimeoutError:
             status, error = "timeout", f"turn exceeded {self.settings.turn_timeout_s}s"
+        except PolicyError as exc:
+            status, error = "error", f"permission policy problem: {exc}"
         except Exception as exc:  # the engine is allowed to fail; the harness is not
             log.exception("engine failed")
             status, error = "error", f"{type(exc).__name__}: {exc}"
@@ -283,34 +288,3 @@ class Worker:
     async def _on_event(self, event: EngineEvent) -> None:
         """Engine events (text, tool calls, results). The dashboard reads the tool_calls table instead."""
 
-    def _inside_workspace(self, tool_input: dict) -> bool:
-        raw = tool_input.get("file_path") or tool_input.get("path")
-        if not raw:
-            return False
-        root = self.settings.workspace.resolve()
-        path = Path(raw)
-        path = (path if path.is_absolute() else root / path).resolve()  # resolve() also folds any ".."
-        return path == root or root in path.parents
-
-    def make_gate(self, turn_id: int, lane: str):
-        """The gate every tool call passes through, with an audit row per call.
-
-        Placeholder rules until phase 8 brings the real policy: harness tools and file tools inside
-        the workspace are allowed, everything else is denied.
-        """
-
-        async def gate(tool: str, tool_input: dict) -> GateResult:
-            if tool.startswith(HARNESS_TOOL_PREFIX):
-                allow, rule, reason = True, "invariant:harness-tools", ""
-            elif tool in FILE_TOOLS and self._inside_workspace(tool_input):
-                allow, rule, reason = True, "placeholder:workspace-files", ""
-            else:
-                allow, rule = False, "default-deny"
-                reason = "No permission policy is loaded yet, so this tool is not allowed."
-            self.db.execute(
-                "INSERT INTO tool_calls(turn_id, tool, input_json, decision, rule, created_at) VALUES (?, ?, ?, ?, ?, ?)",
-                (turn_id, tool, json.dumps(tool_input, default=str)[:4000], "allow" if allow else "deny", rule, now()),
-            )
-            return GateResult(allow, reason)
-
-        return gate

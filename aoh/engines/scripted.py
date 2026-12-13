@@ -4,12 +4,15 @@ It drives the real harness tools and the real policy gate exactly as a model wou
 of the harness cannot tell the difference. Two modes:
   * script mode (tests): ScriptedEngine(script=[Call(...), Say(...)]) plays fixed steps;
   * rules mode (the demo): case-insensitive regexes in INTENTS map phrases to tool calls.
-Later phases add intents next to the tools they use; unmatched text gets the help reply.
+Intents sit next to the tools they use; unmatched text gets the help reply. Built-in tools (Bash,
+Write, WebFetch) go through the gate like everything else; rules mode then runs them with a small
+local executor, except publishing commands, which are only ever simulated.
 """
 
 from __future__ import annotations
 
 import asyncio
+import os
 import re
 import uuid
 from pathlib import Path
@@ -104,7 +107,63 @@ INTENTS: list[Intent] = [
         "tell me later <text>  (or: in a moment say <text>)",
         "_heads_up",
     ),
+    Intent("run-command", _rx(r"^\s*run\s+(?P<cmd>.+?)\s*$"), "run ls", "_run_command"),
+    Intent(
+        "write-file",
+        _rx(r"^\s*write\s+(?P<name>[^:\s]+)\s*:\s*(?P<text>.*?)\s*$"),
+        "write notes.txt: buy milk",
+        "_write_file",
+    ),
+    Intent(
+        "create-file",
+        _rx(r"^\s*create\s+(?P<name>\S+)\s+with\s+(?P<text>.*?)\s*$"),
+        "create todo.txt with buy milk",
+        "_write_file",
+    ),
+    Intent("fetch-url", _rx(r"^\s*fetch\s+(?P<url>https?://\S+)\s*$"), "fetch https://example.com", "_fetch"),
+    Intent(
+        "publish",
+        _rx(r"^\s*(?:push to github|(?P<cmd>git\s+push\b.*?))\s*$"),
+        "push to github  (approval needed; the push is only simulated)",
+        "_publish",
+    ),
 ]
+
+# Commands that would publish something. The policy asks before one runs; even when approved,
+# this engine only simulates it, so the demo never writes to the network.
+_PUBLISHING = re.compile(r"\bgit\s+push\b|\bnpm\s+publish\b|\bdocker\s+push\b|\bcurl\b.*\s-X\s*(POST|PUT|PATCH|DELETE)", re.I)
+SIMULATED_PUSH = "approved, simulated push (nothing left this machine)"
+SHELL_TIMEOUT_S, OUTPUT_LIMIT, FETCH_LIMIT = 20, 3000, 1000
+_KEEP_ENV = ("PATH", "SYSTEMROOT", "COMSPEC", "LANG", "TZ", "TEMP", "TMP")  # nothing secret reaches the shell
+
+
+def _short(reason: str) -> str:
+    """The human part of a gate denial: drop the "do not try another way" instruction meant for a model."""
+    return reason.split(" Do not try", 1)[0].strip()
+
+
+async def local_executor(tool: str, args: dict, cwd: Path) -> str:
+    """Runs an allowed built-in tool for the rules-mode demo: shell in the workspace, URL fetch, file access."""
+    if tool == "Bash":
+        proc = await asyncio.create_subprocess_shell(
+            str(args.get("command", "")), cwd=cwd, stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.STDOUT,
+            env={k: os.environ[k] for k in _KEEP_ENV if k in os.environ},
+        )
+        try:
+            out, _ = await asyncio.wait_for(proc.communicate(), SHELL_TIMEOUT_S)
+        except asyncio.TimeoutError:
+            proc.kill()
+            await proc.wait()
+            return f"timed out after {SHELL_TIMEOUT_S}s and was stopped"
+        return f"exit code {proc.returncode}\n{out.decode('utf-8', 'replace')[:OUTPUT_LIMIT]}".rstrip()
+    if tool == "WebFetch":
+        import httpx
+
+        async with httpx.AsyncClient(timeout=10, follow_redirects=True) as client:
+            resp = await client.get(str(args.get("url", "")))
+        return f"HTTP {resp.status_code}\n{resp.text[:FETCH_LIMIT]}"
+    return ScriptedEngine.builtin(tool, args)
+
 
 def _clock(m: re.Match) -> tuple[int, int] | None:
     """Hour and minute from a regex match that used _TIME, handling am/pm. None if out of range."""
@@ -145,8 +204,11 @@ class _Run:
     async def emit(self, kind: str, **data: Any) -> None:
         await self.req.on_event(EngineEvent(kind, data))  # type: ignore[arg-type]
 
-    async def call(self, tool: str, args: dict) -> tuple[bool, str]:
-        """Gate, then run, one tool call. Returns (ran, output-or-denial-reason)."""
+    async def call(self, tool: str, args: dict, *, simulate: str | None = None) -> tuple[bool, str]:
+        """Gate, then run, one tool call. Returns (ran, output-or-denial-reason).
+
+        With `simulate`, an allowed call returns that text instead of running (used for publishing).
+        """
         harness = {t.name: t for t in self.req.tools}
         gate_name = harness_tool_name(tool) if tool in harness else tool
         self.tool_calls += 1
@@ -159,8 +221,12 @@ class _Run:
         try:
             if tool in harness:
                 out = await harness[tool].handler(args, self.req.tool_ctx)
+            elif simulate is not None:
+                out = simulate
             elif self.engine.executor is not None:
                 out = await self.engine.executor(tool, args)
+            elif self.engine.script is None:  # rules mode: the real (small) local executor
+                out = await local_executor(tool, args, self.req.cwd)
             else:
                 out = self.engine.builtin(tool, args)
         except Exception as exc:  # a failing tool is reported to the "model", not fatal
@@ -359,6 +425,30 @@ class ScriptedEngine:
         if not ran:
             return f"I could not send that: {out}"
         return f"📨 Heads-up sent with send_message ({out}): {m['text']}"
+
+    async def _bash(self, run: _Run, command: str) -> tuple[bool, str]:
+        """Run a shell command through the gate. A publishing command is simulated even when approved."""
+        simulate = SIMULATED_PUSH if _PUBLISHING.search(command) else None
+        return await run.call("Bash", {"command": command}, simulate=simulate)
+
+    async def _run_command(self, run: _Run, m: re.Match) -> str:
+        ran, out = await self._bash(run, m["cmd"])
+        return f"▶️ `{m['cmd']}`\n{out}" if ran else f"🚫 I couldn't run `{m['cmd']}`: {_short(out)}"
+
+    async def _publish(self, run: _Run, m: re.Match) -> str:
+        command = m["cmd"] or "git push origin main"
+        ran, out = await self._bash(run, command)
+        return f"🚀 `{command}`: {out}" if ran else f"🚫 I did not push: {_short(out)}"
+
+    async def _write_file(self, run: _Run, m: re.Match) -> str:
+        # An absolute path with the person's own ".." kept in: the policy folds it, so "../x" is caught.
+        target = str(run.req.cwd.resolve() / m["name"])
+        ran, out = await run.call("Write", {"file_path": target, "content": m["text"]})
+        return f"📄 Wrote {m['name']}." if ran else f"🚫 I couldn't write {m['name']}: {_short(out)}"
+
+    async def _fetch(self, run: _Run, m: re.Match) -> str:
+        ran, out = await run.call("WebFetch", {"url": m["url"], "prompt": "return the page text"})
+        return f"🌐 {m['url']}\n{out}" if ran else f"🚫 I did not fetch {m['url']}: {_short(out)}"
 
     def _help(self, message: str, source: str, lane: str) -> str:
         lines = [f'You said: "{message}"', f"(woken by {source}, {lane} lane)", ""]

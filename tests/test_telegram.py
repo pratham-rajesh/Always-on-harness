@@ -6,7 +6,7 @@ from dataclasses import replace
 import httpx
 import pytest
 
-from aoh import outbox
+from aoh import approvals, outbox
 from aoh.channels.telegram import TelegramChannel, chunk_text
 from aoh.store import kv_get
 
@@ -147,3 +147,81 @@ async def test_typing_only_while_a_telegram_chat_turn_is_claimed(channel, db):
 async def _submit(channel, db):
     await channel.handle_update(update(1, "hi"))
     return inbox_rows(db)[0]["id"]
+
+
+# --- approval cards and buttons -----------------------------------------------------------------------
+
+
+def make_card(db, settings, command="git push origin main"):
+    """An approval request plus its card in the outbox, as the gate creates them."""
+    return approvals.open_request(
+        db, settings, turn_id=None, tool="Bash", tool_input={"command": command}, rule="publish-needs-me", channel="telegram"
+    )
+
+
+def tap(update_id, data, chat=CHAT, message_id=101):
+    return {"update_id": update_id, "callback_query": {
+        "id": f"cb{update_id}", "data": data, "message": {"message_id": message_id, "chat": {"id": int(chat)}}}}
+
+
+async def test_an_approval_card_is_sent_with_approve_and_deny_buttons(channel, fake, db, settings):
+    approval_id = make_card(db, settings)
+    await outbox.dispatch_once(db, {"telegram": channel})
+    (sent,) = fake.of("sendMessage")
+    assert sent["text"].startswith("🔐 May I run a command:")
+    (buttons,) = sent["reply_markup"]["inline_keyboard"]
+    assert [b["callback_data"] for b in buttons] == [f"ap:{approval_id}:approve", f"ap:{approval_id}:deny"]
+
+
+async def test_tapping_approve_decides_answers_the_tap_and_updates_the_card(channel, fake, db, settings):
+    approval_id = make_card(db, settings)
+    await outbox.dispatch_once(db, {"telegram": channel})
+    card_id = int(db.execute("SELECT external_id FROM outbox").fetchone()[0])
+    fake.updates = [tap(20, f"ap:{approval_id}:approve", message_id=card_id)]
+    await channel.poll_once(timeout=0)
+    assert approvals.status_of(db, approval_id) == "approved"
+    assert fake.of("answerCallbackQuery")[0]["text"] == "✅ Approved"
+    edit = fake.of("editMessageText")[0]
+    assert edit["message_id"] == card_id and edit["text"].endswith("✅ Approved") and edit["reply_markup"] == {"inline_keyboard": []}
+    assert db.execute("SELECT COUNT(*) FROM inbox").fetchone()[0] == 0  # a tap never touches the inbox
+
+
+async def test_a_second_tap_is_told_it_is_already_decided(channel, fake, db, settings):
+    approval_id = make_card(db, settings)
+    await channel.handle_update(tap(20, f"ap:{approval_id}:deny"))
+    await channel.handle_update(tap(21, f"ap:{approval_id}:approve"))
+    assert approvals.status_of(db, approval_id) == "denied"
+    assert fake.of("answerCallbackQuery")[1]["text"] == "Already denied"
+
+
+async def test_a_tap_from_another_chat_is_ignored(channel, fake, db, settings):
+    approval_id = make_card(db, settings)
+    await channel.handle_update(tap(20, f"ap:{approval_id}:approve", chat="999"))
+    assert approvals.status_of(db, approval_id) == "pending" and fake.of("answerCallbackQuery") == []
+
+
+async def test_an_unknown_button_does_nothing(channel, fake, db, settings):
+    await channel.handle_update(tap(20, "something-else"))
+    assert fake.of("answerCallbackQuery")[0]["text"] == "That button is not recognised."
+
+
+async def test_an_expired_card_loses_its_buttons_once(channel, fake, db, settings):
+    approval_id = make_card(db, settings)
+    await outbox.dispatch_once(db, {"telegram": channel})
+    await channel.sync_cards()
+    assert fake.of("editMessageText") == []  # still pending: leave the buttons
+    db.execute("UPDATE approvals SET status='expired' WHERE id=?", (approval_id,))
+    await channel.sync_cards()
+    await channel.sync_cards()
+    (edit,) = fake.of("editMessageText")  # edited exactly once
+    assert edit["text"].endswith("⌛ Expired")
+
+
+async def test_typed_approve_is_resolved_out_of_band_and_never_queued(channel, fake, db, settings):
+    approval_id = make_card(db, settings)
+    fake.updates = [update(30, f"/approve {approval_id}")]
+    await channel.poll_once(timeout=0)
+    assert approvals.status_of(db, approval_id) == "approved"
+    assert db.execute("SELECT COUNT(*) FROM inbox").fetchone()[0] == 0
+    reply = db.execute("SELECT channel, body FROM outbox WHERE kind='reply'").fetchone()
+    assert reply["channel"] == "telegram" and reply["body"].startswith("✅ Approved #1")

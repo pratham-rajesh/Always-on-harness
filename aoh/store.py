@@ -51,7 +51,7 @@ MIGRATIONS: list[str] = [
     CREATE TABLE tool_calls (                  -- permission audit log + live view
       id INTEGER PRIMARY KEY, turn_id INTEGER REFERENCES turns(id),
       tool TEXT NOT NULL, input_json TEXT NOT NULL,
-      decision TEXT NOT NULL,                  -- allow | deny | approved | denied | expired
+      decision TEXT NOT NULL,                  -- allow | deny | ask (waiting) | approved | denied | expired
       rule TEXT,                               -- which rule matched (audit trail)
       approval_id INTEGER, created_at TEXT NOT NULL
     );

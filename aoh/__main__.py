@@ -39,15 +39,22 @@ async def once(prompt: str, engine_name: str | None) -> int:
     """Run one prompt through the engine with no inbox or worker: a quick way to try an engine."""
     from .config import load_settings
     from .engines import get_engine
-    from .engines.base import GateResult, TurnRequest
+    from .engines.base import TurnRequest
+    from .gate import make_gate
+    from .policy import PolicyError, load_policy
+    from .store import connect
     from .tools import ToolContext, all_tools
 
     settings = load_settings()
     engine = get_engine(settings, engine_name)
-
-    async def gate(tool: str, tool_input: dict) -> GateResult:
-        # The real policy gate arrives in phase 8; until then `once` refuses every tool call.
-        return GateResult(False, "the policy gate is not wired up yet")
+    db = connect(settings.db_path)
+    try:
+        policy = load_policy(settings)
+    except PolicyError as exc:
+        print(f"permission policy: {exc}", file=sys.stderr)
+        return 2
+    # The same policy as `aoh run`. There is nobody to ask here, so anything that needs approval is refused.
+    gate = make_gate(settings, db, policy, turn_id=None, lane="chat", can_ask=False)
 
     async def show(event) -> None:
         if event.kind in ("tool_call", "tool_result"):
@@ -62,7 +69,7 @@ async def once(prompt: str, engine_name: str | None) -> int:
             model=settings.model,
             cwd=settings.workspace,
             tools=all_tools(),
-            tool_ctx=ToolContext(settings=settings, source="cli"),
+            tool_ctx=ToolContext(settings=settings, db=db, source="cli"),
             gate=gate,
             on_event=show,
         )
@@ -79,6 +86,7 @@ async def run(console: bool) -> None:
     from .channels import console as console_channel
     from .config import load_settings
     from .engines import get_engine
+    from .policy import PolicyError, load_policy
     from .store import connect, kv_set, now
     from .worker import Worker
 
@@ -88,6 +96,11 @@ async def run(console: bool) -> None:
     logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = load_settings()
     settings.workspace.mkdir(parents=True, exist_ok=True)
+    try:  # fail at startup, not on the first tool call, if the rules are missing or broken
+        policy = load_policy(settings)
+    except PolicyError as exc:
+        raise SystemExit(f"permission policy: {exc}") from None
+    print(f"policy: {len(policy.rules)} rules, default {policy.default} ({settings.policy_path})", flush=True)
     engine = get_engine(settings)
     name, why = settings.resolve_engine()
     print(f"aoh {__version__} · engine: {engine.name} ({why})", flush=True)
@@ -119,6 +132,7 @@ async def run(console: bool) -> None:
         tasks.append(asyncio.create_task(telegram.poll_loop(), name="telegram-poll"))
         typing = TelegramChannel(settings, connect(settings.db_path), telegram.client)
         tasks.append(asyncio.create_task(typing.typing_loop(), name="telegram-typing"))
+        tasks.append(asyncio.create_task(typing.card_loop(), name="telegram-cards"))
     tasks.append(asyncio.create_task(outbox.dispatch_loop(connect(settings.db_path), registry), name="outbox"))
     if console:
         tasks.append(asyncio.create_task(console_channel.read_loop(connect(settings.db_path)), name="console"))
@@ -148,6 +162,8 @@ def main(argv: list[str] | None = None) -> int:
             print("\nstopped.")
         return 0
     if args.cmd == "once":
+        if hasattr(sys.stdout, "reconfigure"):
+            sys.stdout.reconfigure(encoding="utf-8", errors="replace")  # replies contain emoji; Windows consoles are cp1252
         return asyncio.run(once(args.prompt, args.engine))
     print(f"`aoh {args.cmd}` is not built yet; see the build phases.", file=sys.stderr)
     return 2

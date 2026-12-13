@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import time
 
-from . import inbox
+from . import approvals, inbox
 from .config import load_settings
 from .store import connect, kv_get, kv_set
 
@@ -42,9 +42,13 @@ INBOX_COLS = [("id", 4), ("status", 8), ("lane", 10), ("source", 8), ("body", 50
 OUTBOX_COLS = [("id", 4), ("status", 7), ("channel", 9), ("kind", 8), ("attempts", 3), ("body", 56)]
 TURNS_COLS = [("id", 4), ("status", 8), ("lane", 10), ("engine", 9), ("tool_calls", 3), ("input_tokens", 6), ("started_at", 20), ("reply", 40)]
 TOOL_COLS = [("id", 4), ("turn_id", 4), ("tool", 22), ("decision", 8), ("rule", 24), ("input_json", 40)]
+APPROVAL_COLS = [("id", 4), ("status", 8), ("tool", 10), ("rule", 20), ("decided_via", 9), ("summary", 52), ("expires_at", 20)]
 
 
 def cmd_say(db, args) -> int:
+    if (parsed := approvals.parse_command(args.text)) is not None:  # decisions skip the inbox
+        print(approvals.command_reply(db, parsed[0], parsed[1], "cli"))
+        return 0
     row_id = inbox.submit(db, "cli", args.text, reply_to="console")
     print(f"queued as inbox #{row_id}")
     if not args.wait:
@@ -62,6 +66,12 @@ def cmd_say(db, args) -> int:
         time.sleep(0.3)
     print(f"(no reply within {args.timeout}s; is `aoh run` running?)", file=sys.stderr)
     return 1
+
+
+def cmd_decide(db, args) -> int:
+    """aohctl approve N / aohctl deny N: written to the database; the waiting turn sees it within ~2 seconds."""
+    print(approvals.command_reply(db, args.cmd, args.number, "cli"))
+    return 0
 
 
 def cmd_pause(db, args) -> int:
@@ -87,7 +97,7 @@ def snapshot(db) -> str:
         "LIVE TOOL CALLS\n" + table(recent(db, "SELECT * FROM tool_calls", 8), TOOL_COLS),
         "OUTBOX\n" + table(recent(db, "SELECT * FROM outbox", 8), OUTBOX_COLS),
         "APPROVALS (pending)\n" + table(db.execute("SELECT * FROM approvals WHERE status='pending' ORDER BY id").fetchall(),
-                                        [("id", 4), ("tool", 10), ("summary", 60), ("expires_at", 20)]),
+                                        [("id", 4), ("tool", 10), ("rule", 18), ("summary", 50), ("expires_at", 20)]),
     ]
     return "\n\n".join(parts)
 
@@ -108,8 +118,11 @@ def build_parser() -> argparse.ArgumentParser:
     say.add_argument("text")
     say.add_argument("--wait", action="store_true", help="wait for the reply and print it")
     say.add_argument("--timeout", type=int, default=30)
-    for name in ("inbox", "outbox", "turns", "tools"):
+    for name in ("inbox", "outbox", "turns", "tools", "approvals"):
         sub.add_parser(name, help=f"show recent {name}")
+    for name in ("approve", "deny"):
+        decide = sub.add_parser(name, help=f"{name} a waiting action (no number: the only pending one)")
+        decide.add_argument("number", type=int, nargs="?")
     for name in ("pause", "resume", "watch", "doctor"):
         sub.add_parser(name)
     return p
@@ -129,12 +142,15 @@ def main(argv: list[str] | None = None) -> int:
         "outbox": ("SELECT * FROM outbox", OUTBOX_COLS),
         "turns": ("SELECT * FROM turns", TURNS_COLS),
         "tools": ("SELECT * FROM tool_calls", TOOL_COLS),
+        "approvals": ("SELECT * FROM approvals", APPROVAL_COLS),
     }
     if args.cmd in tables:
         sql, cols = tables[args.cmd]
         print(table(recent(db, sql), cols))
         return 0
-    return {"say": cmd_say, "pause": cmd_pause, "resume": cmd_resume, "watch": cmd_watch}[args.cmd](db, args)
+    handlers = {"say": cmd_say, "pause": cmd_pause, "resume": cmd_resume, "watch": cmd_watch,
+                "approve": cmd_decide, "deny": cmd_decide}
+    return handlers[args.cmd](db, args)
 
 
 if __name__ == "__main__":

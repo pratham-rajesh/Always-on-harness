@@ -1,10 +1,10 @@
 """Slash commands the harness answers itself, with no model turn (/status, /new, /pause ...).
 
 They never count against the daily turn cap. The worker calls run() for a chat row whose body
-starts with "/". Commands that belong to later pieces (/timers, /memory, /approve ...) are added
-to COMMANDS by those phases; an unknown command gets a pointer to /help.
-Approvals are NOT handled here in the end: /approve and /deny are resolved out of band by the
-channel (the worker may be blocked inside the very turn that is waiting for the answer).
+starts with "/"; an unknown command gets a pointer to /help.
+/approve and /deny are listed here for /help, but channels resolve them out of band first
+(approvals.handle_text): the worker may be blocked inside the very turn that is waiting for the
+answer, so a queued copy could never run. This copy only answers when the worker is free.
 """
 
 from __future__ import annotations
@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
-from . import memory, scheduler, sessions
+from . import approvals, memory, scheduler, sessions
 from .config import Settings
 from .store import kv_get, kv_set, parse_ts, to_ts
 
@@ -142,6 +142,23 @@ async def cmd_cancel(ctx: CommandContext, args: str) -> str:
     return scheduler.cancel_timer(ctx.db, timer_id)
 
 
+async def _decide(ctx: CommandContext, decision: str, args: str) -> str:
+    word = args.strip().lstrip("#")
+    if word and not word.isdigit():
+        return f"Usage: /{decision} <approval number>"
+    return approvals.command_reply(ctx.db, decision, int(word) if word else None, "chat")
+
+
+async def cmd_approve(ctx: CommandContext, args: str) -> str:
+    # Channels normally resolve /approve themselves (approvals.handle_text), because the worker is
+    # blocked inside the turn that is waiting. This copy answers when the worker is free.
+    return await _decide(ctx, "approve", args)
+
+
+async def cmd_deny(ctx: CommandContext, args: str) -> str:
+    return await _decide(ctx, "deny", args)
+
+
 # name -> (handler, one-line help). Later phases add their commands here.
 COMMANDS: dict[str, tuple[Handler, str]] = {
     "help": (cmd_help, "list commands"),
@@ -151,6 +168,8 @@ COMMANDS: dict[str, tuple[Handler, str]] = {
     "reflect": (cmd_reflect, "tidy the memory files now"),
     "timers": (cmd_timers, "list active timers"),
     "cancel": (cmd_cancel, "cancel a timer: /cancel N"),
+    "approve": (cmd_approve, "allow a waiting action: /approve N"),
+    "deny": (cmd_deny, "refuse a waiting action: /deny N"),
     "pause": (cmd_pause, "kill switch: stop starting turns"),
     "resume": (cmd_resume, "undo /pause"),
 }

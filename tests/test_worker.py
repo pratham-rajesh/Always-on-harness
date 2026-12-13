@@ -153,13 +153,13 @@ async def test_failed_background_turn_raises_an_alert(db, make_worker):
     assert alert["kind"] == "alert" and "kaboom" in alert["body"]
 
 
-async def test_gate_allows_harness_tools_denies_others_and_audits_both(db, make_worker):
+async def test_gate_audits_every_call_with_the_rule_that_decided_it(db, make_worker):
     from aoh.tools import ToolSpec
 
     async def ping(args, ctx):
         return "pong"
 
-    engine = ScriptedEngine([Call("ping"), Call("Bash", {"command": "ls"}), Say("done")])
+    engine = ScriptedEngine([Call("ping"), Call("Bash", {"command": "sudo ls"}), Say("done")])
     worker = make_worker(engine)
     import aoh.worker as worker_module
 
@@ -171,7 +171,7 @@ async def test_gate_allows_harness_tools_denies_others_and_audits_both(db, make_
     finally:
         worker_module.all_tools = original
     calls = [(r["tool"], r["decision"], r["rule"]) for r in db.execute("SELECT * FROM tool_calls ORDER BY id")]
-    assert calls == [("mcp__aoh__ping", "allow", "invariant:harness-tools"), ("Bash", "deny", "default-deny")]
+    assert calls == [("mcp__aoh__ping", "allow", "invariant:harness-tools"), ("Bash", "deny", "no-sudo")]
     assert one(db, "SELECT tool_calls FROM turns")["tool_calls"] == 2
 
 

@@ -1,18 +1,34 @@
 # Permission rules. Harness-owned: the agent cannot edit this file (see aoh/policy.py).
-# Order of evaluation: hard invariants in code, then `deny` rules, then the first matching
-# allow/ask rule in file order, then `default`.
+# Order of evaluation: hard invariants in code (nothing is written outside workspace/, .env, data/
+# and config/ are never read, harness tools are always allowed), then every `deny` rule, then the
+# first matching allow/ask rule in file order, then `default`. `default` may be ask or deny, never allow.
+#
+# A rule matches when all of its keys match:
+#   tool     glob, "|" separates alternatives            (required)
+#   command  regex searched in Bash's command
+#   path     glob; anything inside the workspace is written workspace/<path>
+#   url      regex searched in WebFetch's url
+#   lanes    [chat, background]; leave out for both
+#   reason   shown to the agent when a deny rule fires
+# How long an approval waits is AOH_APPROVAL_TIMEOUT_S (no answer = denied).
 default: ask
-approval_timeout_seconds: 300
-background_ask: wait          # wait | deny  (deny = never page me for background jobs)
+background_ask: wait          # wait | deny   (deny: background jobs never page me during quiet hours)
 rules:
   - id: no-sudo
     tool: Bash
     command: '\b(sudo|su|mkfs|shutdown|reboot|dd)\b|rm\s+-[a-z]*r[a-z]*f?\s+(/|~)'
     action: deny
+    reason: Privileged and destructive commands are never allowed.
   - id: no-pipe-to-shell
     tool: Bash
     command: '(curl|wget)[^|]*\|\s*(ba|z)?sh'
     action: deny
+    reason: Piping a download into a shell is never allowed.
+  # find can delete or write files, so it is only "read-only" when it does neither.
+  - id: find-can-act
+    tool: Bash
+    command: '\bfind\b.*\s-(exec|execdir|ok|okdir|delete|fprint\w*|fls)\b'
+    action: ask
   - id: read-only-shell
     tool: Bash
     command: '^\s*(ls|pwd|date|whoami|cat|head|tail|wc|echo|grep|find|tree|python --version|git (status|log|diff|show))\b[^;&|`$<>]*$'
