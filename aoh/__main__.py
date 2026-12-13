@@ -75,7 +75,7 @@ async def run(console: bool) -> None:
     """The one process: worker + outbox dispatcher (+ console reader), all talking through SQLite."""
     import logging
 
-    from . import outbox, scheduler
+    from . import memory, outbox, scheduler
     from .channels import console as console_channel
     from .config import load_settings
     from .engines import get_engine
@@ -95,6 +95,8 @@ async def run(console: bool) -> None:
     # One connection per task, all pointing at the same file.
     main_db = connect(settings.db_path)
     kv_set(main_db, "started_at", now())
+    memory.ensure_memory(settings)
+    scheduler.seed_system_timers(main_db, settings)
     registry: dict = {"console": console_channel.ConsoleChannel()}
     telegram = None
     if settings.telegram_token:

@@ -12,10 +12,12 @@ from __future__ import annotations
 import asyncio
 import re
 import uuid
+from pathlib import Path
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable
 
+from .. import memory
 from .base import EngineEvent, GateResult, TurnRequest, TurnResult, harness_tool_name
 
 # Runs a built-in tool (Bash, Write, ...) once the gate has allowed it. Returns the output text.
@@ -88,6 +90,15 @@ INTENTS: list[Intent] = [
     Intent("list-timers", _rx(r"^\s*(?:list|show)\s+(?:my\s+)?timers\s*$"), "list my timers", "_list_timers"),
     Intent("cancel-timer", _rx(r"^\s*cancel\s+timer\s+#?(?P<id>\d+)\s*$"), "cancel timer 3", "_cancel_timer"),
     Intent(
+        "remember-topic",
+        _rx(r"^\s*remember\s+for\s+(?P<topic>[^:]+?)\s*:\s*(?P<text>.+?)\s*$"),
+        "remember for school: demo is Friday",
+        "_remember_topic",
+    ),
+    Intent("remember", _rx(r"^\s*remember\s+(?:that\s+)?(?P<text>.+?)\s*$"), "remember that I'm vegetarian", "_remember"),
+    Intent("what-remembered", _rx(r"^\s*what do you remember\b"), "what do you remember", "_what_remembered"),
+    Intent("recall", _rx(r"^\s*(?:recall|search)\s+(?P<q>.+?)\s*$"), "search vegetarian", "_recall"),
+    Intent(
         "heads-up",
         _rx(r"^\s*(?:tell me later|in a moment,? say)\s*[:,]?\s+(?P<text>.+?)\s*$"),
         "tell me later <text>  (or: in a moment say <text>)",
@@ -151,7 +162,7 @@ class _Run:
             elif self.engine.executor is not None:
                 out = await self.engine.executor(tool, args)
             else:
-                out = f"(no executor configured; {tool} was allowed but not run)"
+                out = self.engine.builtin(tool, args)
         except Exception as exc:  # a failing tool is reported to the "model", not fatal
             out = f"{tool} failed: {exc}"
             await self.emit("tool_result", tool=gate_name, is_error=True, text=out)
@@ -176,6 +187,18 @@ class ScriptedEngine:
         self.delay_ms = delay_ms
         self.executor = executor
 
+    @staticmethod
+    def builtin(tool: str, args: dict) -> str:
+        """A tiny stand-in for the coding SDK's file tools. Only runs after the gate has allowed the call."""
+        path = Path(args.get("file_path") or args.get("path") or "")
+        if tool == "Read":
+            return path.read_text(encoding="utf-8")[:3000]
+        if tool == "Write":
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(args.get("content", ""), encoding="utf-8")
+            return f"wrote {path.name}"
+        return f"(no executor configured; {tool} was allowed but not run)"
+
     async def run(self, req: TurnRequest) -> TurnResult:
         if self.delay_ms:
             await asyncio.sleep(self.delay_ms / 1000)  # keeps turns visible on the dashboard
@@ -198,6 +221,8 @@ class ScriptedEngine:
 
     async def _apply_rules(self, run: _Run) -> str:
         ctx = run.req.tool_ctx
+        if memory.REFLECT_MARKER in run.req.prompt or memory.CHECK_MARKER in run.req.prompt:
+            return await self._reflect(run)
         if ctx.lane == "background":
             return await self._background(run)
         replies = []
@@ -209,6 +234,59 @@ class ScriptedEngine:
             else:
                 replies.append(self._help(message, ctx.source, ctx.lane))
         return "\n\n".join(replies)
+
+    async def _remember_topic(self, run: _Run, m: re.Match) -> str:
+        return await self._tool_reply(run, "remember", {"text": m["text"], "topic": m["topic"]}, "📝 {out}")
+
+    async def _remember(self, run: _Run, m: re.Match) -> str:
+        return await self._tool_reply(run, "remember", {"text": m["text"]}, "📝 {out}")
+
+    async def _recall(self, run: _Run, m: re.Match) -> str:
+        return await self._tool_reply(run, "recall", {"query": m["q"]}, "🔎 {out}")
+
+    async def _what_remembered(self, run: _Run, m: re.Match) -> str:
+        """Read the memory files through the gate, like any other file access."""
+        s = run.req.tool_ctx.settings
+        parts = []
+        for path in (memory.core_path(s), memory.index_path(s)):
+            ran, out = await run.call("Read", {"file_path": str(path)})
+            parts.append(f"{path.name}:\n{out.strip()}" if ran else f"I could not read {path.name}: {out}")
+        return "🧠 Here is what I have in memory.\n\n" + "\n\n".join(parts)
+
+    async def _write(self, run: _Run, path: Path, text: str) -> bool:
+        ran, _ = await run.call("Write", {"file_path": str(path), "content": text})
+        return ran
+
+    async def _reflect(self, run: _Run) -> str:
+        """Deterministic memory housekeeping, with every file change going through the gate."""
+        s = run.req.tool_ctx.settings
+        memory.ensure_memory(s)
+        removed = archived = 0
+        files = [memory.core_path(s), *sorted(memory.notes_dir(s).glob("*.md"))]
+        for path in files:
+            text, n = memory.dedupe_bullets(memory.read_text(path))
+            if n and await self._write(run, path, text):
+                removed += n
+        core = memory.read_text(memory.core_path(s))
+        if len(core) > memory.CORE_CAP:
+            new_core, moved = memory.split_overflow(core, memory.CORE_CAP)
+            archive = memory.notes_dir(s) / "archive.md"
+            old = memory.read_text(archive) or "# Archive\n"
+            if moved and await self._write(run, archive, old.rstrip("\n") + "\n" + "\n".join(moved) + "\n"):
+                if await self._write(run, memory.core_path(s), new_core):
+                    archived = len(moved)
+                    index = memory.read_text(memory.index_path(s))
+                    if "notes/archive.md:" not in index:
+                        await self._write(run, memory.index_path(s), index.rstrip("\n") + "\n- notes/archive.md: older core.md bullets\n")
+        size = len(memory.read_text(memory.core_path(s)))
+        if not (removed or archived):
+            return f"🧹 Memory tidy-up: nothing to change (core.md is {size}/{memory.CORE_CAP} characters)."
+        done = []
+        if removed:
+            done.append(f"removed {removed} duplicate bullet(s)")
+        if archived:
+            done.append(f"moved {archived} older bullet(s) to notes/archive.md")
+        return f"🧹 Memory tidy-up: {', '.join(done)}. core.md is now {size}/{memory.CORE_CAP} characters."
 
     async def _background(self, run: _Run) -> str:
         """A timer fired (or another background wake). The only way to reach the person is send_message."""

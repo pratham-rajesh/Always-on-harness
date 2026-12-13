@@ -3,8 +3,7 @@
 Each ToolSpec carries a name, description, JSON schema and async handler. Engine adapters
 expose them in whatever shape their SDK wants (the Claude adapter wraps them in an in-process
 MCP server, the scripted engine calls the handlers directly), so the tools themselves never
-import an SDK. send_message and the timer tools are here; remember/recall (phase 7)
-register themselves in all_tools() as they are built.
+import an SDK. send_message, the timer tools and remember/recall are here.
 """
 
 from __future__ import annotations
@@ -14,7 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable
 
-from . import outbox, scheduler
+from . import memory, outbox, scheduler
 from .config import Settings
 from .store import now, parse_ts, to_ts
 
@@ -215,6 +214,53 @@ CANCEL_TIMER = ToolSpec(
 )
 
 
+# --- memory ----------------------------------------------------------------------------------------
+
+async def remember(args: dict[str, Any], ctx: ToolContext) -> str:
+    return memory.remember(ctx.settings, str(args.get("text", "")), (args.get("topic") or None))
+
+
+async def recall(args: dict[str, Any], ctx: ToolContext) -> str:
+    return memory.recall(_need_db(ctx), ctx.settings, str(args.get("query", "")), int(args.get("limit") or 8))
+
+
+REMEMBER = ToolSpec(
+    name="remember",
+    description=(
+        "Save something lasting: a fact about the person, a preference, a correction or a standing order. "
+        "Without `topic` it goes in core.md, which is shown to you every turn, so keep it short and only for what "
+        "matters every day. With a `topic` it goes in a separate note (listed in index.md) that you read on demand. "
+        "Do this during the turn, not later: you will not remember it otherwise."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "text": {"type": "string", "description": "One self-contained fact, in a sentence."},
+            "topic": {"type": "string", "description": "Optional note name, e.g. 'school' or 'garden'."},
+        },
+        "required": ["text"],
+    },
+    handler=remember,
+)
+
+RECALL = ToolSpec(
+    name="recall",
+    description=(
+        "Search the conversation history and the topic notes. Use it when the person refers to something "
+        "you cannot see in the memory shown to you. Give a few distinctive words."
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "query": {"type": "string", "description": "A few words to look for."},
+            "limit": {"type": "integer", "description": "Maximum results. Default 8."},
+        },
+        "required": ["query"],
+    },
+    handler=recall,
+)
+
+
 def all_tools() -> list[ToolSpec]:
     """The harness tools offered to every turn. Filled in as the phases add them."""
-    return [SEND_MESSAGE, SET_TIMER, SCHEDULE, LIST_TIMERS, CANCEL_TIMER]
+    return [SEND_MESSAGE, SET_TIMER, SCHEDULE, LIST_TIMERS, CANCEL_TIMER, REMEMBER, RECALL]

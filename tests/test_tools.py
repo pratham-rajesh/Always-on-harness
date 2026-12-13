@@ -60,7 +60,7 @@ async def test_chat_message_is_never_held(db, settings, quiet):
 
 
 def test_send_message_is_a_registered_harness_tool():
-    assert [t.name for t in all_tools()] == ["send_message", "set_timer", "schedule", "list_timers", "cancel_timer"]
+    assert [t.name for t in all_tools()] == ["send_message", "set_timer", "schedule", "list_timers", "cancel_timer", "remember", "recall"]
     assert SEND_MESSAGE.input_schema["required"] == ["text"]
 
 

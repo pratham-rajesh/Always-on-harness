@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
-from . import scheduler
+from . import memory, scheduler, sessions
 from .config import Settings
 from .store import kv_get, kv_set, parse_ts, to_ts
 
@@ -95,8 +95,28 @@ async def cmd_status(ctx: CommandContext, args: str) -> str:
     )
 
 
+def is_reflect(body: str) -> bool:
+    """/reflect needs a model turn, so the worker runs it instead of run() below."""
+    words = body.strip().split(None, 1)
+    return bool(words) and words[0].startswith("/") and words[0][1:].split("@")[0].lower() == "reflect"
+
+
+async def cmd_memory(ctx: CommandContext, args: str) -> str:
+    s = ctx.settings
+    return (
+        f"core.md ({len(memory.read_text(memory.core_path(s)))}/{memory.CORE_CAP} chars)\n"
+        f"{memory.read_text(memory.core_path(s)).strip() or '(empty)'}\n\n"
+        f"index.md ({len(memory.read_text(memory.index_path(s)))}/{memory.INDEX_CAP} chars)\n"
+        f"{memory.read_text(memory.index_path(s)).strip() or '(empty)'}"
+    )
+
+
+async def cmd_reflect(ctx: CommandContext, args: str) -> str:
+    return "(the worker runs /reflect)"  # listed here so /help shows it
+
+
 async def cmd_new(ctx: CommandContext, args: str) -> str:
-    ctx.db.execute("DELETE FROM sessions WHERE conversation=?", (ctx.conversation,))
+    sessions.forget(ctx.db, ctx.conversation)
     return "Okay, starting fresh. I won't resume the previous session on the next message."
 
 
@@ -127,6 +147,8 @@ COMMANDS: dict[str, tuple[Handler, str]] = {
     "help": (cmd_help, "list commands"),
     "status": (cmd_status, "engine, queue, today's usage, next timer"),
     "new": (cmd_new, "forget the chat session; start fresh"),
+    "memory": (cmd_memory, "show core.md and index.md"),
+    "reflect": (cmd_reflect, "tidy the memory files now"),
     "timers": (cmd_timers, "list active timers"),
     "cancel": (cmd_cancel, "cancel a timer: /cancel N"),
     "pause": (cmd_pause, "kill switch: stop starting turns"),
