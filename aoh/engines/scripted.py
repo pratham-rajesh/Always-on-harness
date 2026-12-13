@@ -52,7 +52,14 @@ def _rx(expr: str) -> re.Pattern:
 
 # The phrasing table. Keep it short and readable: the README lists these rows.
 # Handlers are methods on ScriptedEngine taking (run, match) and returning the reply text.
-INTENTS: list[Intent] = []
+INTENTS: list[Intent] = [
+    Intent(
+        "heads-up",
+        _rx(r"^\s*(?:tell me later|in a moment,? say)\s*[:,]?\s+(?P<text>.+?)\s*$"),
+        "tell me later <text>  (or: in a moment say <text>)",
+        "_heads_up",
+    ),
+]
 
 MESSAGES_MARKER = "[New message(s)]"
 SEVERAL_HEADER = "The person sent several messages; answer them together:"
@@ -156,6 +163,13 @@ class ScriptedEngine:
             else:
                 replies.append(self._help(message, ctx.source, ctx.lane))
         return "\n\n".join(replies)
+
+    async def _heads_up(self, run: _Run, m: re.Match) -> str:
+        """Send a message now through the send_message tool; the final reply then confirms it."""
+        ran, out = await run.call("send_message", {"text": m["text"]})
+        if not ran:
+            return f"I could not send that: {out}"
+        return f"📨 Heads-up sent with send_message ({out}): {m['text']}"
 
     def _help(self, message: str, source: str, lane: str) -> str:
         lines = [f'You said: "{message}"', f"(woken by {source}, {lane} lane)", ""]
