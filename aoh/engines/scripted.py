@@ -361,6 +361,10 @@ class ScriptedEngine:
         if ctx.source == "timer":
             await run.call("send_message", {"text": f"⏰ {task}"})
             return f"Timer fired; sent a reminder: {task}"
+        if ctx.source == "webhook":
+            hook = re.search(r"A webhook arrived \('([^']*)'\)", run.req.prompt)
+            await run.call("send_message", {"text": f"🔔 Webhook '{hook[1] if hook else '?'}': {task[:300]}"})
+            return f"Webhook received; told the person: {task[:80]}"
         return f"Woken by {ctx.source}; nothing to say."
 
     async def _tool_reply(self, run: _Run, tool: str, args: dict, ok: str) -> str:

@@ -1,0 +1,49 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>aoh · always-on harness</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header>
+    <h1>aoh <small>always-on harness</small></h1>
+    <span id="engine" class="badge"></span>
+    <span id="worker" class="badge"></span>
+    <span id="quiet" class="badge" hidden></span>
+    <span class="spacer"></span>
+    <span id="today" class="muted"></span>
+    <span id="uptime" class="muted"></span>
+    <button id="toggle" type="button"></button>
+  </header>
+
+  <div id="banner" hidden></div>
+
+  <main>
+    <section id="chat-panel">
+      <h2>Chat</h2>
+      <div id="messages" aria-live="polite"></div>
+      <form id="chat-form" autocomplete="off">
+        <input id="chat-input" placeholder="Say something, or try /status, /help, run ls, push to github" maxlength="4000" autofocus>
+        <button type="submit">Send</button>
+      </form>
+    </section>
+
+    <section id="right">
+      <div id="pipeline" aria-label="pipeline">
+        <div class="stage" id="st-inbox"><h3>Inbox</h3><b></b><span></span></div>
+        <div class="arrow">→</div>
+        <div class="stage" id="st-worker"><h3>Worker</h3><b></b><span></span></div>
+        <div class="arrow">→</div>
+        <div class="stage" id="st-outbox"><h3>Outbox</h3><b></b><span></span></div>
+      </div>
+
+      <nav id="tabs" role="tablist"></nav>
+      <div id="tab-body"></div>
+    </section>
+  </main>
+
+  <script src="/static/app.js"></script>
+</body>
+</html>

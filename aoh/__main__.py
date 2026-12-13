@@ -84,6 +84,7 @@ async def run(console: bool) -> None:
 
     from . import memory, outbox, scheduler
     from .channels import console as console_channel
+    from .channels import web as web_channel
     from .config import load_settings
     from .engines import get_engine
     from .policy import PolicyError, load_policy
@@ -110,7 +111,7 @@ async def run(console: bool) -> None:
     kv_set(main_db, "started_at", now())
     memory.ensure_memory(settings)
     scheduler.seed_system_timers(main_db, settings)
-    registry: dict = {"console": console_channel.ConsoleChannel()}
+    registry: dict = {"console": console_channel.ConsoleChannel(), "web": web_channel.WebChannel()}
     telegram = None
     if settings.telegram_token:
         from .channels.telegram import TelegramChannel
@@ -134,6 +135,12 @@ async def run(console: bool) -> None:
         tasks.append(asyncio.create_task(typing.typing_loop(), name="telegram-typing"))
         tasks.append(asyncio.create_task(typing.card_loop(), name="telegram-cards"))
     tasks.append(asyncio.create_task(outbox.dispatch_loop(connect(settings.db_path), registry), name="outbox"))
+    app = web_channel.build_app(settings, connect(settings.db_path), engine.name)
+    tasks.append(asyncio.create_task(web_channel.serve(app, settings), name="web"))
+    url = f"http://{settings.web_host}:{settings.web_port}/"
+    # A generated token is only known to this process, so show it; a configured one stays in .env.
+    print(f"dashboard: {url}" + (f"?token={settings.web_token}" if settings.web_token_generated else " (token: AOH_WEB_TOKEN)"), flush=True)
+    print("webhooks: " + ("POST /hooks/<name> with X-AOH-Token" if settings.webhook_token else "off (set AOH_WEBHOOK_TOKEN to enable)"), flush=True)
     if console:
         tasks.append(asyncio.create_task(console_channel.read_loop(connect(settings.db_path)), name="console"))
     try:
