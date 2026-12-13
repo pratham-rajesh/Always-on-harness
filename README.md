@@ -8,13 +8,35 @@ on a server, wakes itself for a message, a timer or a webhook, remembers you bet
 does anything risky, and can message you first. It is a small, readable Python harness (about 4,300 lines) that you can
 wrap around any coding-agent SDK, and it runs for **$0**.
 
-**🎥 Demo video:** VIDEO_LINK_HERE
-
 > **Honest note on the brain.** The default engine is a *rule-based* one with no model. It understands a fixed set of
 > phrasings ("remind me in 2 minutes to stretch", "run ls", "push to github") and drives the *real* inbox, timers,
 > memory, permission gate and outbox, exactly as a model would. The harness is the subject of this project, so it is
 > the part that is real. A Claude Agent SDK adapter ships as an optional engine; this submission never runs it
-> (see [Limits](#limits-and-future-work)).
+> (see [Limits](#limits)).
+
+## What's built
+
+- **The five pieces**, working end to end through one SQLite file: inbox, timers, memory, permissions and outbox.
+- **Two lanes.** A chat lane (one turn at a time, quick messages batched, a resumable session) and a background lane for
+  timers and webhooks (fresh session per turn, a few in parallel, silent unless the agent calls `send_message`).
+- **Three ways in, plus the scheduler.** A Telegram bot (long polling, so no open ports), a live web dashboard with a REST
+  API and an SSE stream, a console REPL with an `aohctl` CLI, and token-protected webhooks with idempotent delivery.
+- **Timers that survive downtime.** One-off, interval and cron timers; after an outage a cron timer fires once, not once
+  per missed slot; system timers (the nightly reflect) cannot be cancelled by the agent.
+- **Memory the agent maintains.** `core.md`, an index and topic notes with size caps, FTS5 transcript search, "unseen
+  notices" so chat knows what background jobs said, and a nightly consolidation job that is size-checked afterwards.
+- **A real permission gate.** Hard invariants in code, YAML deny/allow/ask rules, per-call audit rows with the rule id,
+  approval cards with Telegram buttons and dashboard buttons, `/approve` and `/deny` handled out of band, and a
+  fail-closed default (timeout, restart and cancelled turn all mean deny).
+- **Delivery you can trust.** An outbox with retries, exponential backoff, a dead-letter state, quiet hours that hold
+  non-urgent messages, and chunking for Telegram.
+- **Operations.** A kill switch (`/pause`, `/resume`), a usage ledger with a daily turn cap, crash recovery on startup,
+  `aoh doctor`, a `/healthz` endpoint, and a Docker image with `restart: unless-stopped`.
+- **Pluggable engines.** A normalized event stream, a rule-based default engine, and an optional Claude Agent SDK adapter
+  whose tool calls pass through the same gate.
+- **A $0 guard** that refuses to start if an API key is present.
+- **Verification.** About 290 offline tests, a GitHub Actions workflow (tests plus a Docker build that waits for the
+  healthcheck), deployment, architecture and demo guides in [`docs/`](docs).
 
 ## The five pieces
 
@@ -269,17 +291,15 @@ tests/ · docs/ · Dockerfile · compose.yaml · .github/workflows/ci.yml
   chat replies and approval requests never are.
 - **A $0 guard.** The default path cannot spend money, and an accidental API key stops the process instead of billing.
 
-## Limits and future work
+## Limits
 
-- Single user and a single chat conversation (`main`).
+- Built for a single user and a single chat conversation (`main`).
 - The default engine is rule-based, so it only understands the phrasings above. It demonstrates the harness; it is not
   an assistant.
 - The `claude_sdk` adapter has **never been run live**. It was written from the documented SDK API and tested with fakes.
   If it is used, the Claude plan's own rate limits apply, and the policy gate only covers what the SDK lets the adapter
   intercept.
 - "Publish" actions (such as `git push`) are always simulated by the rule-based engine, even when approved.
-- Not built: steering a running turn with a new message, timed grants ("allow for 1h"), file uploads from Telegram, and a
-  free hosted-model engine.
 
 ## Credits
 

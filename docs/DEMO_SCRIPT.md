@@ -116,7 +116,7 @@ Show the repo URL, `https://github.com/pratham-rajesh/Always-on-harness`. Credit
 
 ## After recording
 
-- Paste the video URL into the README, replacing `VIDEO_LINK_HERE`.
+- Add the video link near the top of the README.
 - Restore `AOH_QUIET_HOURS` to your real value.
 
 ## The dashboard screenshot
