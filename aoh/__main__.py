@@ -82,6 +82,9 @@ async def run(console: bool) -> None:
     from .worker import Worker
 
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(name)s %(message)s", datefmt="%H:%M:%S")
+    # httpx logs every request URL at INFO, and a Telegram URL contains the bot token.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpcore").setLevel(logging.WARNING)
     settings = load_settings()
     settings.workspace.mkdir(parents=True, exist_ok=True)
     engine = get_engine(settings)
@@ -94,8 +97,17 @@ async def run(console: bool) -> None:
     registry = {"console": console_channel.ConsoleChannel()}
     tasks = [
         asyncio.create_task(Worker(settings, connect(settings.db_path), engine).loop(), name="worker"),
-        asyncio.create_task(outbox.dispatch_loop(connect(settings.db_path), registry), name="outbox"),
     ]
+    if settings.telegram_token:
+        from .channels.telegram import TelegramChannel
+
+        telegram = TelegramChannel(settings, connect(settings.db_path))
+        registry["telegram"] = telegram
+        tasks.append(asyncio.create_task(telegram.poll_loop(), name="telegram-poll"))
+        tasks.append(asyncio.create_task(TelegramChannel(settings, connect(settings.db_path), telegram.client).typing_loop(), name="telegram-typing"))
+        if not settings.telegram_chat_id:
+            print("telegram: no TELEGRAM_ALLOWED_CHAT_ID yet; message the bot and read your chat id from the log", flush=True)
+    tasks.append(asyncio.create_task(outbox.dispatch_loop(connect(settings.db_path), registry), name="outbox"))
     if console:
         tasks.append(asyncio.create_task(console_channel.read_loop(connect(settings.db_path)), name="console"))
     try:
