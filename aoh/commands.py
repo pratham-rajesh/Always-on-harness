@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from typing import Awaitable, Callable
 
+from . import scheduler
 from .config import Settings
 from .store import kv_get, kv_set, parse_ts, to_ts
 
@@ -109,11 +110,25 @@ async def cmd_resume(ctx: CommandContext, args: str) -> str:
     return "Resumed. Working through the queue."
 
 
+async def cmd_timers(ctx: CommandContext, args: str) -> str:
+    return scheduler.describe_active(ctx.db, ctx.settings)
+
+
+async def cmd_cancel(ctx: CommandContext, args: str) -> str:
+    try:
+        timer_id = int(args.strip().lstrip("#"))
+    except ValueError:
+        return "Usage: /cancel <timer number>  (see /timers)"
+    return scheduler.cancel_timer(ctx.db, timer_id)
+
+
 # name -> (handler, one-line help). Later phases add their commands here.
 COMMANDS: dict[str, tuple[Handler, str]] = {
     "help": (cmd_help, "list commands"),
     "status": (cmd_status, "engine, queue, today's usage, next timer"),
     "new": (cmd_new, "forget the chat session; start fresh"),
+    "timers": (cmd_timers, "list active timers"),
+    "cancel": (cmd_cancel, "cancel a timer: /cancel N"),
     "pause": (cmd_pause, "kill switch: stop starting turns"),
     "resume": (cmd_resume, "undo /pause"),
 }

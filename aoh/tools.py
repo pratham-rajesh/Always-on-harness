@@ -3,7 +3,7 @@
 Each ToolSpec carries a name, description, JSON schema and async handler. Engine adapters
 expose them in whatever shape their SDK wants (the Claude adapter wraps them in an in-process
 MCP server, the scripted engine calls the handlers directly), so the tools themselves never
-import an SDK. send_message is here; the timer tools (phase 6) and remember/recall (phase 7)
+import an SDK. send_message and the timer tools are here; remember/recall (phase 7)
 register themselves in all_tools() as they are built.
 """
 
@@ -11,11 +11,12 @@ from __future__ import annotations
 
 import sqlite3
 from dataclasses import dataclass
+from datetime import datetime, timedelta
 from typing import Any, Awaitable, Callable
 
-from . import outbox
+from . import outbox, scheduler
 from .config import Settings
-from .store import now, parse_ts
+from .store import now, parse_ts, to_ts
 
 
 @dataclass
@@ -91,6 +92,129 @@ SEND_MESSAGE = ToolSpec(
 )
 
 
+# --- timers ----------------------------------------------------------------------------------------
+
+TIMER_PROMPT_HINT = (
+    "The prompt runs later in a FRESH session that has no memory of this chat, so write it to stand "
+    "alone: who it is for, what to do, why, and any links or details it needs."
+)
+
+
+def _need_db(ctx: ToolContext) -> sqlite3.Connection:
+    if ctx.db is None:
+        raise RuntimeError("this tool needs a database connection in the tool context")
+    return ctx.db
+
+
+def _timer_confirmation(row: sqlite3.Row, ctx: ToolContext) -> str:
+    return f"timer #{row['id']} at {scheduler.fmt_local(row['next_fire_at'], ctx.settings.zone)}"
+
+
+async def set_timer(args: dict[str, Any], ctx: ToolContext) -> str:
+    db, zone = _need_db(ctx), ctx.settings.zone
+    prompt = str(args.get("prompt", "")).strip()
+    if not prompt:
+        return "Not set: `prompt` is empty."
+    try:
+        if args.get("in_minutes") is not None:
+            when = scheduler.utc_now() + timedelta(minutes=float(args["in_minutes"]))
+        elif args.get("at"):
+            try:
+                local = datetime.strptime(str(args["at"]).strip(), "%Y-%m-%d %H:%M")
+            except ValueError:
+                return "Not set: `at` must look like 2026-12-12 18:00 (local time)."
+            when = local.replace(tzinfo=zone)
+        else:
+            return "Not set: give either `in_minutes` or `at`."
+        row = scheduler.add_timer(
+            db, ctx.settings, "once", to_ts(when), prompt, conversation=ctx.conversation, model=None
+        )
+    except ValueError as exc:
+        return f"Not set: {exc}."
+    return _timer_confirmation(row, ctx)
+
+
+async def schedule(args: dict[str, Any], ctx: ToolContext) -> str:
+    prompt = str(args.get("prompt", "")).strip()
+    if not prompt:
+        return "Not scheduled: `prompt` is empty."
+    try:
+        row = scheduler.add_timer(
+            _need_db(ctx), ctx.settings, "cron", str(args.get("cron", "")), prompt, conversation=ctx.conversation
+        )
+    except ValueError as exc:
+        return f"Not scheduled: {exc}."
+    return f"{_timer_confirmation(row, ctx)} (first run), repeating on cron '{row['spec']}'"
+
+
+async def list_timers(args: dict[str, Any], ctx: ToolContext) -> str:
+    return scheduler.describe_active(_need_db(ctx), ctx.settings)
+
+
+async def cancel_timer(args: dict[str, Any], ctx: ToolContext) -> str:
+    try:
+        timer_id = int(args.get("timer_id"))
+    except (TypeError, ValueError):
+        return "Not cancelled: `timer_id` must be a number."
+    return scheduler.cancel_timer(_need_db(ctx), timer_id)  # system timers are refused
+
+
+SET_TIMER = ToolSpec(
+    name="set_timer",
+    description=(
+        "Wake yourself once, later. Use it for 'remind me', 'check on this in an hour' or any one-off future "
+        "task. Give either in_minutes (may be fractional) or at (local time, 'YYYY-MM-DD HH:MM'). "
+        + TIMER_PROMPT_HINT
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "prompt": {"type": "string", "description": "Self-contained instructions for the future turn."},
+            "in_minutes": {"type": "number", "description": "Fire this many minutes from now."},
+            "at": {"type": "string", "description": "Local date and time, 'YYYY-MM-DD HH:MM'."},
+        },
+        "required": ["prompt"],
+    },
+    handler=set_timer,
+)
+
+SCHEDULE = ToolSpec(
+    name="schedule",
+    description=(
+        "Wake yourself on a repeating schedule given as a 5-field cron expression in the person's local time "
+        "(minute hour day-of-month month weekday), e.g. '0 9 * * 1-5' for weekdays at 9:00. Too-frequent "
+        "schedules are rejected. " + TIMER_PROMPT_HINT
+    ),
+    input_schema={
+        "type": "object",
+        "properties": {
+            "cron": {"type": "string", "description": "5-field cron expression, local time."},
+            "prompt": {"type": "string", "description": "Self-contained instructions for each run."},
+        },
+        "required": ["cron", "prompt"],
+    },
+    handler=schedule,
+)
+
+LIST_TIMERS = ToolSpec(
+    name="list_timers",
+    description="List the active timers with their next fire time (local), kind and prompt. Check this before adding a duplicate.",
+    input_schema={"type": "object", "properties": {}},
+    handler=list_timers,
+)
+
+CANCEL_TIMER = ToolSpec(
+    name="cancel_timer",
+    description="Cancel an active timer by number (see list_timers). System timers cannot be cancelled.",
+    input_schema={
+        "type": "object",
+        "properties": {"timer_id": {"type": "integer", "description": "The timer number."}},
+        "required": ["timer_id"],
+    },
+    handler=cancel_timer,
+)
+
+
 def all_tools() -> list[ToolSpec]:
     """The harness tools offered to every turn. Filled in as the phases add them."""
-    return [SEND_MESSAGE]
+    return [SEND_MESSAGE, SET_TIMER, SCHEDULE, LIST_TIMERS, CANCEL_TIMER]

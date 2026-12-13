@@ -60,7 +60,7 @@ async def test_chat_message_is_never_held(db, settings, quiet):
 
 
 def test_send_message_is_a_registered_harness_tool():
-    assert [t.name for t in all_tools()] == ["send_message"]
+    assert [t.name for t in all_tools()] == ["send_message", "set_timer", "schedule", "list_timers", "cancel_timer"]
     assert SEND_MESSAGE.input_schema["required"] == ["text"]
 
 
@@ -78,7 +78,7 @@ async def test_tool_exposed_on_the_aoh_mcp_server_under_its_mcp_name(tmp_path, m
     monkeypatch.setattr(sdk, "create_sdk_mcp_server", spy)
     adapter.build_mcp_server(make_request(tmp_path, tools=all_tools()))
     assert captured["name"] == "aoh"  # the CLI shows it as mcp__aoh__send_message
-    assert [t.name for t in captured["tools"]] == ["send_message"]
+    assert [t.name for t in captured["tools"]] == [t.name for t in all_tools()]
 
 
 async def test_heads_up_message_is_queued_before_the_final_reply(make_worker, db):

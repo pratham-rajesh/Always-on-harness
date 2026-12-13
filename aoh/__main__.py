@@ -9,6 +9,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+from dataclasses import replace
 
 from . import __version__
 
@@ -74,7 +75,7 @@ async def run(console: bool) -> None:
     """The one process: worker + outbox dispatcher (+ console reader), all talking through SQLite."""
     import logging
 
-    from . import outbox
+    from . import outbox, scheduler
     from .channels import console as console_channel
     from .config import load_settings
     from .engines import get_engine
@@ -94,19 +95,28 @@ async def run(console: bool) -> None:
     # One connection per task, all pointing at the same file.
     main_db = connect(settings.db_path)
     kv_set(main_db, "started_at", now())
-    registry = {"console": console_channel.ConsoleChannel()}
-    tasks = [
-        asyncio.create_task(Worker(settings, connect(settings.db_path), engine).loop(), name="worker"),
-    ]
+    registry: dict = {"console": console_channel.ConsoleChannel()}
+    telegram = None
     if settings.telegram_token:
         from .channels.telegram import TelegramChannel
 
         telegram = TelegramChannel(settings, connect(settings.db_path))
         registry["telegram"] = telegram
-        tasks.append(asyncio.create_task(telegram.poll_loop(), name="telegram-poll"))
-        tasks.append(asyncio.create_task(TelegramChannel(settings, connect(settings.db_path), telegram.client).typing_loop(), name="telegram-typing"))
         if not settings.telegram_chat_id:
             print("telegram: no TELEGRAM_ALLOWED_CHAT_ID yet; message the bot and read your chat id from the log", flush=True)
+    if settings.primary_channel not in registry:
+        # Agent-initiated messages (timers, webhooks) need somewhere to go; never let them dead-letter.
+        print(f"note: primary channel '{settings.primary_channel}' is not running, so timer messages go to the console", flush=True)
+        settings = replace(settings, primary_channel="console")
+
+    tasks = [
+        asyncio.create_task(Worker(settings, connect(settings.db_path), engine).loop(), name="worker"),
+        asyncio.create_task(scheduler.loop(connect(settings.db_path), settings), name="scheduler"),
+    ]
+    if telegram:
+        tasks.append(asyncio.create_task(telegram.poll_loop(), name="telegram-poll"))
+        typing = TelegramChannel(settings, connect(settings.db_path), telegram.client)
+        tasks.append(asyncio.create_task(typing.typing_loop(), name="telegram-typing"))
     tasks.append(asyncio.create_task(outbox.dispatch_loop(connect(settings.db_path), registry), name="outbox"))
     if console:
         tasks.append(asyncio.create_task(console_channel.read_loop(connect(settings.db_path)), name="console"))
