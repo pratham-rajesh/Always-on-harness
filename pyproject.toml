@@ -38,3 +38,4 @@ aoh = ["web/static/*"]
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 testpaths = ["tests"]
+pythonpath = ["."]  # so `from tests.conftest import ...` works with a plain `pytest`, not only `python -m pytest`
