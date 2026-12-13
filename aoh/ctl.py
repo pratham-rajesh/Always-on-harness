@@ -12,7 +12,7 @@ import sqlite3
 import sys
 import time
 
-from . import approvals, inbox
+from . import approvals, inbox, memory, scheduler
 from .config import load_settings
 from .store import connect, kv_get, kv_set
 
@@ -86,6 +86,19 @@ def cmd_resume(db, args) -> int:
     return 0
 
 
+def cmd_timers(db, args) -> int:
+    print(scheduler.describe_active(db, load_settings()))
+    return 0
+
+
+def cmd_memory(db, args) -> int:
+    s = load_settings()
+    for label, path, cap in (("core.md", memory.core_path(s), memory.CORE_CAP), ("index.md", memory.index_path(s), memory.INDEX_CAP)):
+        text = memory.read_text(path)
+        print(f"{label} ({len(text)}/{cap} chars)\n{text.strip() or '(empty)'}\n")
+    return 0
+
+
 def snapshot(db) -> str:
     """The terminal twin of the dashboard: one screen of the whole pipeline."""
     paused = "PAUSED" if kv_get(db, "paused") == "1" else "running"
@@ -123,6 +136,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("approve", "deny"):
         decide = sub.add_parser(name, help=f"{name} a waiting action (no number: the only pending one)")
         decide.add_argument("number", type=int, nargs="?")
+    sub.add_parser("timers", help="show active timers")
+    sub.add_parser("memory", help="show core.md and index.md")
     for name in ("pause", "resume", "watch", "doctor"):
         sub.add_parser(name)
     return p
@@ -149,7 +164,7 @@ def main(argv: list[str] | None = None) -> int:
         print(table(recent(db, sql), cols))
         return 0
     handlers = {"say": cmd_say, "pause": cmd_pause, "resume": cmd_resume, "watch": cmd_watch,
-                "approve": cmd_decide, "deny": cmd_decide}
+                "approve": cmd_decide, "deny": cmd_decide, "timers": cmd_timers, "memory": cmd_memory}
     return handlers[args.cmd](db, args)
 
 

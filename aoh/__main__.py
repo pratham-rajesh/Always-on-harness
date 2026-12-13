@@ -137,7 +137,8 @@ async def run(console: bool) -> None:
     tasks.append(asyncio.create_task(outbox.dispatch_loop(connect(settings.db_path), registry), name="outbox"))
     app = web_channel.build_app(settings, connect(settings.db_path), engine.name)
     tasks.append(asyncio.create_task(web_channel.serve(app, settings), name="web"))
-    url = f"http://{settings.web_host}:{settings.web_port}/"
+    shown_host = "127.0.0.1" if settings.web_host in ("0.0.0.0", "::") else settings.web_host  # what you can type
+    url = f"http://{shown_host}:{settings.web_port}/"
     # A generated token is only known to this process, so show it; a configured one stays in .env.
     print(f"dashboard: {url}" + (f"?token={settings.web_token}" if settings.web_token_generated else " (token: AOH_WEB_TOKEN)"), flush=True)
     print("webhooks: " + ("POST /hooks/<name> with X-AOH-Token" if settings.webhook_token else "off (set AOH_WEBHOOK_TOKEN to enable)"), flush=True)

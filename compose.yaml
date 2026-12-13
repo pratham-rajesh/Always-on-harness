@@ -1,0 +1,20 @@
+services:
+  aoh:
+    build: .
+    restart: unless-stopped            # <- the "always on" line: crashes and reboots bring it back
+    env_file:
+      - path: .env                     # optional: with no .env the harness runs on defaults
+        required: false
+    environment:
+      HOME: /app/data/agent-home       # the agent's own home: none of your ~/.claude leaks in
+      AOH_WEB_HOST: 0.0.0.0            # inside the container; the published port below is localhost-only
+      AOH_WEB_PORT: "8787"
+      AOH_DATA_DIR: /app/data          # these win over the relative paths in .env.example
+      AOH_WORKSPACE: /app/workspace
+      AOH_CONFIG_DIR: /app/config
+    ports:
+      - "127.0.0.1:8787:8787"          # dashboard on this machine only
+    volumes:
+      - ./data:/app/data               # aoh.db: inbox, outbox, timers, approvals, transcript, ledger
+      - ./workspace:/app/workspace     # the agent's files and memory
+      - ./config:/app/config:ro        # persona + policy: read-only to the container

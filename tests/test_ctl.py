@@ -44,3 +44,17 @@ def test_say_slash_approve_skips_the_inbox(ctl_env, db, settings, capsys):
     ctl.main(["say", "/approve 1"])
     assert "✅ Approved #1" in capsys.readouterr().out
     assert db.execute("SELECT COUNT(*) FROM inbox").fetchone()[0] == 0
+
+
+def test_timers_and_memory_subcommands(ctl_env, db, settings, capsys, monkeypatch):
+    from aoh import memory
+
+    monkeypatch.setenv("AOH_WORKSPACE", str(settings.workspace))
+
+    assert ctl.main(["timers"]) == 0
+    assert "No active timers" in capsys.readouterr().out
+    memory.ensure_memory(settings)
+    memory.core_path(settings).write_text("- likes tea\n", encoding="utf-8")
+    assert ctl.main(["memory"]) == 0
+    out = capsys.readouterr().out
+    assert "core.md" in out and "likes tea" in out and "index.md" in out
