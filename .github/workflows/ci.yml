@@ -1,0 +1,38 @@
+name: CI
+
+# Free on a public repo. No secrets: the tests use the rule-based engine and never contact a model.
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: python -m aoh doctor || true # informational: prints the green/red checklist in the log
+      - run: pytest -q
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build the image
+        run: docker build -t aoh:ci .
+      - name: Start it and wait for the healthcheck
+        run: |
+          docker run -d --name aoh-ci -e AOH_WEB_TOKEN=ci-token aoh:ci
+          for i in $(seq 1 30); do
+            status=$(docker inspect -f '{{.State.Health.Status}}' aoh-ci)
+            echo "health: $status"
+            [ "$status" = "healthy" ] && exit 0
+            sleep 2
+          done
+          docker logs aoh-ci
+          exit 1
